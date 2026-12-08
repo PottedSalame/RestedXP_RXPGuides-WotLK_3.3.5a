@@ -502,6 +502,14 @@ inventoryManager.ToggleJunk = ToggleJunk
 
 -- Only compare complete, unlocked stacks whose exact item instance is junk.
 -- Unknown vendor prices are not zero-value items.
+local function KnownQuestItem(id, itemType)
+    if itemType and (itemType == "Quest" or itemType == _G.QUEST or itemType == _G.QUESTS_LABEL or
+        itemType == _G.ITEM_CLASS_QUESTITEM or
+        (_G.GetItemClassInfo and itemType == _G.GetItemClassInfo(12))) then return true end
+    local qid = addon.questItemList and addon.questItemList[id]
+    return qid and addon.IsOnQuest and addon.IsOnQuest(qid)
+end
+
 local function ReadJunkCandidate(bag, slot)
     local id = GetContainerItemID(bag, slot)
     local link = GetContainerItemLink(bag, slot)
@@ -512,9 +520,17 @@ local function ReadJunkCandidate(bag, slot)
     if not id or not link or (locked and locked ~= 0) or
         type(count) ~= "number" or count <= 0 or count == math.huge or
         count ~= math.floor(count) then return end
-    local name, _, _, _, _, _, _, _, _, _, price = GetItemInfo(link)
+    local name, _, _, _, _, itemType, _, _, _, _, price = GetItemInfo(link)
     if not name or type(price) ~= "number" or price < 0 or
         price ~= price or price == math.huge or not IsJunk(id, bag, slot) then return end
+    if not inventoryManager.manualDelete then
+        if KnownQuestItem(id, itemType) or (addon.routePreflight and addon.routePreflight.IsItemReserved and
+            addon.routePreflight:IsItemReserved(id)) then return end
+        if GetContainerItemQuestInfo then
+            local quest, qid = GetContainerItemQuestInfo(bag, slot)
+            if quest == true or quest == 1 or (tonumber(qid) or 0) > 0 then return end
+        end
+    end
     return {bag = bag, slot = slot, id = id, link = link,
         count = count, price = price, value = count * price}
 end
@@ -532,7 +548,15 @@ local function FindJunk(deleteItem)
 
     for bag = BACKPACK_CONTAINER, NUM_BAG_FRAMES do
         local freeSlots, bagType = GetContainerNumFreeSlots(bag)
-        if not deleteItem and (type(freeSlots) ~= "number" or type(bagType) ~= "number") then return end
+        if not deleteItem and (type(freeSlots) ~= "number" or type(bagType) ~= "number") then
+            -- Wrath returns 0,nil for an empty equipment slot. Do not treat
+            -- an equipped bag with unreadable metadata as empty.
+            local equipmentSlot = bag ~= BACKPACK_CONTAINER and ContainerIDToInventoryID
+                and ContainerIDToInventoryID(bag)
+            if not equipmentSlot or GetContainerNumSlots(bag) ~= 0 or
+                not GetInventoryItemID or GetInventoryItemID("player", equipmentSlot) then return end
+            bagType = nil
+        end
         --print(bagType,freeSlots,deleteItem)
         if bagType and bagType == 0 and freeSlots and freeSlots > 0 and not deleteItem then
             return
@@ -551,6 +575,7 @@ local function FindJunk(deleteItem)
     local movingAmmo
     local bestBag, bestSlot, bestCandidate
     local bestValue = math.huge
+    local candidates, highest = 0, -1
 
     for bag = BACKPACK_CONTAINER, NUM_BAG_FRAMES do
         local _,bagType = GetContainerNumFreeSlots(bag)
@@ -574,6 +599,8 @@ local function FindJunk(deleteItem)
                 if not (isProjectile or movingAmmo) then
                     local candidate = ReadJunkCandidate(bag, slot)
                     if candidate then
+                        candidates = candidates + 1
+                        highest = math.max(highest, candidate.value)
                         if candidate.value < bestValue then
                             bestBag = bag
                             bestSlot = slot
@@ -603,6 +630,8 @@ local function FindJunk(deleteItem)
 
     if movingAmmo then
         SortQuiver()
+    elseif not inventoryManager.manualDelete and candidates > 1 and highest == bestValue then
+        return "tie"
     elseif bestBag and bestSlot then
         inventoryManager.deleteBag = bestBag
         inventoryManager.deleteSlot = bestSlot
@@ -610,6 +639,7 @@ local function FindJunk(deleteItem)
     elseif inventoryManager.clickFrame then
         inventoryManager.clickFrame:Hide()
     end
+    if not movingAmmo and not bestCandidate and not deleteItem then return "none" end
     --print(bestBag,bestSlot)
 end
 
@@ -651,6 +681,7 @@ local function DeleteItems(deleteIfFull)
                 addon.comms.PrettyPrint(L("|c%sInventory is full, deleting %sx%s|r"),colour,link,stack)
             end
         end
+        return true
     elseif organizeQuiver and not InCombatLockdown() then
         SortQuiver()
     end
@@ -798,13 +829,43 @@ end
 -- stock ContainerFrame hook and junk textures from ever being installed.
 local bagEvent = IsEventSupported("BAG_UPDATE_DELAYED") and
                      "BAG_UPDATE_DELAYED" or "BAG_UPDATE"
+local lootOpen, lootAuto, lootWarned
+
+-- Retry one live, unlocked slot after actually freeing space. Do not retain
+-- slot numbers across loot windows or replace Blizzard's manual loot order.
+local function RetryFullBagLoot()
+    if not lootOpen or not lootAuto then return end
+    local fallback
+    for i = GetNumLootItems(), 1, -1 do
+        if LootSlotIsItem(i) then
+            local _, _, _, _, locked, quest = GetLootSlotInfo(i)
+            if not locked or locked == 0 then
+                fallback = fallback or i
+                local link = GetLootSlotLink(i)
+                local id = link and tonumber(link:match("item:(%d+)"))
+                if quest == true or quest == 1 or
+                    (id and KnownQuestItem(id, select(6, GetItemInfo(link)))) then
+                    LootSlot(i)
+                    return true
+                end
+            end
+        end
+    end
+    if fallback then LootSlot(fallback); return true end
+end
+
 local WorldFrameHook = function(self,...)
     --local n = self and self:GetName()
     --print(n,...)
+    local retried
     if inventoryManager.IsBagAutomationEnabled() then
-        DeleteItems()
+        -- Wait for the corpse's loot list before giving away the new slot.
+        if (lootOpen or not UnitIsDead("mouseover")) and DeleteItems() then
+            retried = RetryFullBagLoot()
+        end
     end
     OpenItems()
+    return retried
 end
 local f = inventoryManager.DeleteJunkFrame or CreateFrame("Frame","RXPDeleteJunk",UIParent)
 f:RegisterEvent("PLAYER_ENTERING_WORLD")
@@ -817,8 +878,8 @@ if f.SetPassThroughButtons then
     inventoryManager.clickFrame = clickFrame
     clickFrame:SetAllPoints(UIParent)
     clickFrame:SetScript("OnMouseDown", function(self)
-        WorldFrameHook()
-        if GetCVarBool("autoLootDefault") ~= IsModifiedClick("AUTOLOOTTOGGLE") then
+        local retried = WorldFrameHook()
+        if not retried and GetCVarBool("autoLootDefault") ~= IsModifiedClick("AUTOLOOTTOGGLE") then
             for i = GetNumLootItems(), 1, -1 do
                 LootSlot(i)
             end
@@ -844,6 +905,17 @@ if f.SetPassThroughButtons then
     clickFrame:Hide()
 end
 
+if not clickFrame then
+    for i = 1, (_G.LOOTFRAME_NUMBUTTONS or 4) do
+        local button = _G["LootButton" .. i]
+        if button then
+            button:HookScript("OnClick", function()
+                if lootOpen then WorldFrameHook() end
+            end)
+        end
+    end
+end
+
 --You can only delete items on a hardware input, so we hook every keyboard input and mouse click to our item deletion function
 
 f:SetScript("OnEvent",function(self)
@@ -857,20 +929,41 @@ f:SetScript("OnEvent",function(self)
     local lootEvent = addon.events and addon.events.IsEventValid and
         addon.events.IsEventValid("LOOT_READY") and "LOOT_READY" or "LOOT_OPENED"
     self:RegisterEvent(lootEvent)
+    if lootEvent ~= "LOOT_OPENED" then self:RegisterEvent("LOOT_OPENED") end
+    self:RegisterEvent("LOOT_CLOSED")
     self:RegisterEvent("UI_ERROR_MESSAGE")
 
     self:SetScript("OnEvent",function(self,event,flag,msg)
+        if event == "LOOT_CLOSED" then
+            lootOpen, lootAuto, lootWarned = nil, nil, nil
+            if clickFrame then clickFrame:Hide() end
+            return
+        elseif event == "LOOT_OPENED" then
+            lootOpen, lootAuto, lootWarned = true, flag == 1 or flag == true, nil
+        end
+        local errorText = msg or flag
+        local fullError = event == "UI_ERROR_MESSAGE" and type(errorText) == "string" and
+            (errorText == _G.ERR_INV_FULL or errorText == _G.INVENTORY_FULL)
         if clickFrame then
             if inventoryManager.IsBagAutomationEnabled() then
-                if event == "UI_ERROR_MESSAGE" and flag == 3 and msg == INVENTORY_FULL and LootFrame:IsShown() then
+                if fullError and LootFrame:IsShown() then
                     clickFrame:Show()
                 end
             else
                 clickFrame:Hide()
             end
         end
-        if inventoryManager.IsBagAutomationEnabled() then
-            FindJunk()
+        if inventoryManager.IsBagAutomationEnabled() and (event ~= "UI_ERROR_MESSAGE" or fullError) then
+            local reason = FindJunk()
+            if (fullError or event == "LOOT_OPENED") and lootOpen and not lootWarned and
+                reason and GetNumLootItems() > 0 then
+                lootWarned = true
+                if reason == "tie" then
+                    addon.comms.PrettyPrint(L("Bags full: all eligible junk stacks have the same vendor value. Nothing was discarded; choose a stack manually."))
+                else
+                    addon.comms.PrettyPrint(L("Bags full: no eligible junk stack can be safely discarded."))
+                end
+            end
         end
     end)
     RXPCData.discardPile = RXPCData.discardPile or {}
