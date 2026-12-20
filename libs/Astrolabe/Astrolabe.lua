@@ -42,7 +42,7 @@ Note:
 -- DO NOT MAKE CHANGES TO THIS LIBRARY WITHOUT FIRST CHANGING THE LIBRARY_VERSION_MAJOR
 -- STRING (to something unique) OR ELSE YOU MAY BREAK OTHER ADDONS THAT USE THIS LIBRARY!!!
 local LIBRARY_VERSION_MAJOR = "Astrolabe-0.4-RXP335"
-local LIBRARY_VERSION_MINOR = tonumber(string.match("$Revision: 106 $", "(%d+)") or 1)
+local LIBRARY_VERSION_MINOR = tonumber(string.match("$Revision: 107 $", "(%d+)") or 1)
 
 if not DongleStub then error(LIBRARY_VERSION_MAJOR .. " requires DongleStub.") end
 if not DongleStub:IsNewerVersion(LIBRARY_VERSION_MAJOR, LIBRARY_VERSION_MINOR) then return end
@@ -50,7 +50,7 @@ if not DongleStub:IsNewerVersion(LIBRARY_VERSION_MAJOR, LIBRARY_VERSION_MINOR) t
 Astrolabe = {};
 
 -- define local variables for Data Tables (defined at the end of this file)
---local WorldMapSize, MinimapSize, ValidMinimapShapes;
+local WorldMapSize
 
 function Astrolabe:GetVersion()
 	return LIBRARY_VERSION_MAJOR, LIBRARY_VERSION_MINOR;
@@ -130,6 +130,20 @@ local function argcheck(value, num, ...)
 	error(string.format("Bad argument #%d to 'Astrolabe.%s' (%s expected, got %s)", num, name, types, type(value)), 3)
 end
 
+-- A custom zone can have perfectly valid local coordinates but no known
+-- dimensions. The zeroData placeholder must never become a point at (0,0).
+local function hasGeometry(c, z)
+	local data = WorldMapSize[c]
+	if z and z ~= 0 then data = data and data[z] end
+	return data and data.width > 0 and data.height > 0
+end
+
+-- A measured inset uses its parent's guide ID. Even after a bridge rebuild
+-- it must not claim that ID just because its localized name happens to match.
+function Astrolabe:HasBaseZone(c, z)
+	return hasGeometry(c, z) and not WorldMapSize[c][z].reference
+end
+
 local function getContPosition( zoneData, z, x, y )
 	if ( z ~= 0 ) then
 		zoneData = zoneData[z];
@@ -167,6 +181,7 @@ function Astrolabe:ComputeDistance( c1, z1, x1, y1, c2, z2, x2, y2 )
 	
 	z1 = z1 or 0;
 	z2 = z2 or 0;
+	if not hasGeometry(c1, z1) or not hasGeometry(c2, z2) then return end
 	
 	local dist, xDelta, yDelta;
 	if ( c1 == c2 and z1 == z2 ) then
@@ -224,7 +239,7 @@ function Astrolabe:TranslateWorldMapPosition( C, Z, xPos, yPos, nC, nZ )
 	
 	Z = Z or 0;
 	nZ = nZ or 0;
-	if ( nC < 0 ) then
+	if not hasGeometry(C, Z) or not hasGeometry(nC, nZ) then
 		return;
 	end
 	
@@ -306,46 +321,156 @@ function Astrolabe:GetUnitPosition( unit, noMapChange )
 	return c, z, x, y;
 end
 
---*****************************************************************************
--- This function will do its utmost to retrieve some sort of valid position 
--- for the specified unit, including changing the current map zoom (if needed).  
--- However, if a monitored WorldMapFrame (See AstrolabeMapMonitor.lua) is 
--- visible, then will simply return nil if the current zoom does not provide 
--- a valid position for the player unit.  Map Zoom is returned to its previous 
--- setting before this function returns, if it was changed.  
---*****************************************************************************
+local function validPoint(x, y)
+	return x and y and x >= 0 and y >= 0 and x <= 1 and y <= 1 and (x > 0 or y > 0)
+end
+
+-- Some clients add outdoor detail maps (e.g. Northshire) with their own
+-- bounds. Pair the player's local and parent readings in the same frame.
+-- Two sufficiently separated pairs define the rectangle; a third pair
+-- must independently agree before it can be used, for this session only.
+local survey
+local function sampleSurvey(self, c, z, x, y, u, v)
+	local s = survey
+	if c ~= s.c or z ~= s.parent then survey = nil; return end
+	if self.WorldMapVisible or (WorldMapFrame and WorldMapFrame:IsShown()) or
+		not validPoint(x, y) then return end
+	local map = WorldMapSize[c]
+	local px, py = getContPosition(map, z, x, y)
+	local dx, dy = px - s.x, py - s.y
+	if math.abs(dx) < 20 or math.abs(dy) < 20 then return end
+	if s.bounds and (math.abs(px - s.x2) < 10 or math.abs(py - s.y2) < 10) then return end
+
+	-- At most two extra probes per recovery, neither on a timer nor at
+	-- rest. Ask for the actual current zone, not a previously saved index.
+	survey = nil
+	if IsInInstance and IsInInstance() then return end
+	if not u then
+		SetMapToCurrentZone()
+		u, v = GetPlayerMapPosition("player")
+		local same = GetCurrentMapContinent() == c and GetCurrentMapZone() == s.z and
+			GetMapInfo() == s.token
+		if z == 0 then SetMapZoom(c) else SetMapZoom(c, z) end
+		if not same or not validPoint(u, v) or GetCurrentMapContinent() ~= c or
+			GetCurrentMapZone() ~= z then return end
+	end
+	if not s.bounds then
+		if u == s.u or v == s.v then return end
+		local w, h = dx / (u - s.u), dy / (v - s.v)
+		local left, top = px - w*u, py - h*v
+		if w <= 0 or h <= 0 or left < 0 or top < 0 or
+			left+w > map.width or top+h > map.height then return end
+		s.bounds = {width=w, height=h, xOffset=left, yOffset=top, reference=z, token=s.token}
+		s.x2, s.y2 = px, py
+		survey = s
+	else
+		local b = s.bounds
+		if math.abs(b.xOffset + u*b.width - px) <= 0.25 and
+			math.abs(b.yOffset + v*b.height - py) <= 0.25 then
+			map[s.z] = b -- never mutate the shared zeroData sentinel
+		end
+	end
+end
+
+-- Public player readings stay in the guide's reference frame. The native
+-- detail projection remains available for pin placement and distances.
+local function playerPosition(self, c, z, x, y)
+	local data = z and z > 0 and WorldMapSize[c][z]
+	if data and data.reference then
+		if GetMapInfo() ~= data.token or not validPoint(x, y) then return end
+		return c, data.reference, self:TranslateWorldMapPosition(c, z, x, y, c, data.reference)
+	end
+	return c, z, x, y
+end
+
+-- Only recover unsupported outdoor maps while hidden. Read a fresh position
+-- in the new projection, never reinterpret submap percentages as zone ones.
+local retryContinent, retryZone, retryAt
+local function recoverPosition(self, c, z, u, v)
+	if self.WorldMapVisible or (WorldMapFrame and WorldMapFrame:IsShown()) or
+		not c or c < 1 or c > 4 or not z or z <= 0 or not hasGeometry(c, 0) or
+		(IsInInstance and IsInInstance()) then return end
+	local now = GetTime()
+	if retryContinent == c and retryZone == z and now < retryAt then return end
+	retryContinent, retryZone, retryAt = c, z, now + 1
+
+	-- Prefer a known parent when the client's own localized zone name
+	-- matches. Otherwise use the continent, not a guessed subzone offset.
+	local token = GetMapInfo()
+	local parent = GetRealZoneText and GetRealZoneText()
+	local parentZone
+	if c == 2 and token == "Northshire" then
+		for i, name in pairs(self.ContinentList[c]) do
+			if name == "Elwynn" and hasGeometry(c, i) then parentZone = i; break end
+		end
+	elseif parent and parent ~= "" then
+		for i, name in ipairs({GetMapZones(c)}) do
+			if name == parent and hasGeometry(c, i) and not WorldMapSize[c][i].reference then
+				if parentZone then parentZone = nil; break end
+				parentZone = i
+			end
+		end
+	end
+	for attempt = parentZone and 1 or 2, 2 do
+		local zone = attempt == 1 and parentZone or 0
+		if zone == 0 then SetMapZoom(c) else SetMapZoom(c, zone) end
+		if GetCurrentMapContinent() == c and GetCurrentMapZone() == zone then
+			local x, y = GetPlayerMapPosition("player")
+			if validPoint(x, y) then
+				-- Keep the usable hidden projection for the next update. Restoring
+				-- the broken projection here would switch maps on every frame.
+				retryContinent = nil
+				if token and token ~= "" and validPoint(u, v) then
+					if survey and survey.c == c and survey.z == z and
+						survey.token == token and survey.parent == zone then
+						-- The client already restored the detail map. Reuse that pair.
+						sampleSurvey(self, c, zone, x, y, u, v)
+					else
+						local px, py = getContPosition(WorldMapSize[c], zone, x, y)
+						survey = {c=c, z=z, token=token, parent=zone, u=u, v=v, x=px, y=py}
+					end
+				end
+				return c, zone, x, y
+			end
+		end
+	end
+	safe_SetMapZoom(c, z)
+end
+
 function Astrolabe:GetCurrentPlayerPosition()
 	local x, y = GetPlayerMapPosition("player");
+	if not x or not y then return end
+	local c, z = GetCurrentMapContinentAndZone()
+	if not hasGeometry(c, z) and c and c > 0 then return recoverPosition(self, c, z, x, y) end
 	if ( x <= 0 and y <= 0 ) then
 
-		if ( self.WorldMapVisible ) then
+		if self.WorldMapVisible or (WorldMapFrame and WorldMapFrame:IsShown()) then
 			-- we know there is a visible world map, so don't cause 
 			-- WORLD_MAP_UPDATE events by changing map zoom
 			return;
 		end
-		local lastCont, lastZone = GetCurrentMapContinentAndZone()
-		if lastCont==-1 and lastZone==0 and GetMapInfo()=="ScarletEnclave" then
-			lastCont=5
-			lastZone=1
-		end
+		local lastCont, lastZone = c, z
 		SetMapToCurrentZone();
 		x, y = GetPlayerMapPosition("player");
-		if ( x <= 0 and y <= 0 ) then
-			SetMapZoom(GetCurrentMapContinent());
+		local C, Z = GetCurrentMapContinentAndZone()
+		if not hasGeometry(C, Z) then
+			local rc, rz, rx, ry = recoverPosition(self, C, Z, x, y)
+			if rc then return rc, rz, rx, ry end
+			x, y = nil, nil
+		elseif (not x or not y or (x <= 0 and y <= 0)) and C >= 1 and C <= 4 then
+			SetMapZoom(C);
 			x, y = GetPlayerMapPosition("player");
-			if ( x <= 0 and y <= 0 ) then
-				-- we are in an instance or otherwise off the continent map
-				return;
-			end
+			C, Z = GetCurrentMapContinentAndZone()
 		end
-		local C, Z = GetCurrentMapContinent(), GetCurrentMapZone();
 		if ( C ~= lastCont or Z ~= lastZone ) then
 			safe_SetMapZoom(lastCont, lastZone); --set map zoom back to what it was before
 		end
-		return C, Z, x, y;
+		if not x or not y or (x <= 0 and y <= 0) or not hasGeometry(C, Z) then return end
+		return playerPosition(self, C, Z, x, y)
 	end
-	local c, z = GetCurrentMapContinentAndZone()
-	return c, z, x, y;
+	if not c or c < 0 then return end
+	if survey then sampleSurvey(self, c, z, x, y) end
+	return playerPosition(self, c, z, x, y)
 end
 
 
@@ -948,12 +1073,15 @@ end
 
 function Astrolabe:OnShow( frame )
 	-- set the world map to a zoom with a valid player position
-	if not ( self.WorldMapVisible ) then
+	local visible = self.WorldMapVisible or (WorldMapFrame and WorldMapFrame:IsShown())
+	if not visible then
 		SetMapToCurrentZone();
 	end
 	local C, Z = Astrolabe:GetCurrentPlayerPosition();
 	if ( C and C >= 0 ) then
-		safe_SetMapZoom(C, Z);
+		if not visible then
+			safe_SetMapZoom(C, Z);
+		end
 	else
 		frame:Hide();
 		return
@@ -1018,7 +1146,7 @@ local function activate( newInstance, oldInstance )
 		for C in pairs(newInstance.ContinentList) do
 			local zones = { GetMapZones(C) };
 			newInstance.ContinentList[C] = zones;
-			for Z in ipairs(zones) do
+			for Z in pairs(zones) do
 				SetMapZoom(C, Z);
 				zones[Z] = GetMapInfo();
 			end
@@ -1546,7 +1674,7 @@ WorldMapSize = {
 				xOffset = 10327.56786162186,
 				yOffset = 5076.728707808831,
 			},
-                        HrothgarsLanding = {
+			HrothgarsLanding = {
  	 	 		height = 2452.093653509858,
 	 	 	 	width = 3677.082560623348,
 	 	 	 	xOffset = 6419.234857391856,
@@ -1599,10 +1727,11 @@ WorldMapSize = {
 		yOffset = 4885.574573158966,
 		zoneData = {
 			ScarletEnclave = {
-				height = 1333.510259086504,
-				width = 2000.248684963022,
-				xOffset = 22459.46800337001,
-				yOffset = 7672.207074316265,
+				-- WorldMapArea.dbc 502 (map 609), in the virtual EK frame.
+				height = 2108.3333740234375,
+				width = 3162.5,
+				xOffset = 22219.88720703125,
+				yOffset = 8088.84375,
 			},
 		}
 	}
@@ -1617,13 +1746,8 @@ setmetatable(WorldMapSize, zeroData);
 for continent, zones in pairs(Astrolabe.ContinentList) do
 	local mapData = WorldMapSize[continent];
 	for index, mapName in pairs(zones) do
-		--print (index,mapName)
-		if not ( mapData.zoneData[mapName] ) then
-			--WE HAVE A PROBLEM!!!
-			ChatFrame1:AddMessage("Astrolabe is missing data for "..select(index, GetMapZones(continent))..".");
-			mapData.zoneData[mapName] = zeroData;
-		end
-		mapData[index] = mapData.zoneData[mapName];
+		-- Client-added detail maps can be measured on first visit.
+		mapData[index] = mapData.zoneData[mapName] or zeroData
 	end
 	mapData.zoneData = nil;
 end

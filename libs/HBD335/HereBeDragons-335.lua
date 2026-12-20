@@ -143,7 +143,7 @@ local function BuildBridge()
         local localizedZones = { _G.GetMapZones(c) }
         local mapFiles = Astrolabe.ContinentList and
                              Astrolabe.ContinentList[c] or {}
-        for zoneIdx, mapFile in ipairs(mapFiles) do
+        for zoneIdx, mapFile in pairs(mapFiles) do
             local canonical = legacyMapFileAliases[mapFile]
             local id = canonical and mapId[canonical]
             if not id then
@@ -155,7 +155,9 @@ local function BuildBridge()
             -- tokens from their display name, but localized names are never
             -- treated as identity.
             if not id then id = mapId[localizedZones[zoneIdx]] end
-            if id then
+            -- An unsupported submap may even share the parent's display
+            -- name. Never let a placeholder replace a usable zone binding.
+            if id and Astrolabe:HasBaseZone(c, zoneIdx) then
                 uiMapIDToCZ[id] = { c, zoneIdx }
                 czToUiMapID[czKey(c, zoneIdx)] = id
                 nameByID[id] = localizedZones[zoneIdx] or canonical or mapFile
@@ -211,19 +213,14 @@ end
 -- WorldSafeLocs.dbc stores graveyards in the legacy server coordinate frame,
 -- while this 3.3.5 bridge exposes continent-normalized Astrolabe coordinates.
 -- Keep the conversion here so callers never compare those incompatible
--- coordinate systems directly.  The Azeroth frames are the WotLK world-map
--- bounds used by HereBeDragons; Outland is its own world and therefore uses
--- its continent bounds directly.
+-- coordinate systems directly. Left/top in WorldMapArea.dbc (3.3.5a);
+-- use the same yard scale as the private Astrolabe instance, never another
+-- addon's global WorldMapSize.
 local legacyWorldFrames = {
-    [0] = { continent = 2, width = 48033.24, height = 32020.80,
-            left = 36867.97, top = 14848.84, azeroth = true },
-    [1] = { continent = 1, width = 47908.72, height = 31935.28,
-            left = 8552.61, top = 18467.83, azeroth = true },
-    [530] = { continent = 3, width = 17463.987300595,
-              height = 11642.355227091, left = 12996.67,
-              top = 5829.17 },
-    [571] = { continent = 4, width = 47662.70, height = 31772.19,
-              left = 25198.53, top = 11072.07, azeroth = true },
+    [0]   = { continent = 2, left = 18171.970703125, top = 11176.34375 },
+    [1]   = { continent = 1, left = 17066.599609375, top = 12799.900390625 },
+    [530] = { continent = 3, left = 12996.0390625, top = 5821.359375 },
+    [571] = { continent = 4, left = 9217.15234375, top = 10593.375 },
 }
 
 local function transformLegacyExpansionPosition(x, y, instance)
@@ -233,14 +230,14 @@ local function transformLegacyExpansionPosition(x, y, instance)
 
     -- Blood Elf and Draenei zones live in map 530 in the 3.3.5 data files but
     -- are rendered on the Eastern Kingdoms and Kalimdor continent maps.  These
-    -- are the same WotLK transforms used by HereBeDragons proper.
+    -- are the two outdoor shifts from WorldMapTransforms.dbc (rows 2, 3).
     if instance == 530 then
-        if x >= -10133.3 and x <= -2666.67 and
+        if x >= -10133.333 and x <= -2666.667 and
                 y >= 4800 and y <= 16000 then
-            return x + 2662.8, y - 2400, 0
+            return x + 2400, y - 2400, 0
         elseif x >= -16000 and x <= -8000 and
-                y >= -6933.33 and y <= 533.33 then
-            return x + 17600, y + 10339.7, 1
+                y >= -6933.333 and y <= 533.333 then
+            return x + 17600, y + 10133.333, 1
         end
     end
     return x, y, instance
@@ -254,27 +251,9 @@ local function legacyPositionToAstrolabe(x, y, instance)
 
     x, y, instance = transformLegacyExpansionPosition(x, y, instance)
     local frame = legacyWorldFrames[instance]
-    local maps = _G.WorldMapSize
-    local continent = frame and maps and maps[frame.continent]
-    if not frame or not continent or not continent.width or
-            not continent.height then
-        return nil, nil, nil
-    end
-
-    local nx = (frame.left - x) / frame.width
-    local ny = (frame.top - y) / frame.height
-    if frame.azeroth then
-        local world = maps[0]
-        if not world or not world.width or not world.height then
-            return nil, nil, nil
-        end
-        nx = (nx * world.width - (continent.xOffset or 0)) /
-                 continent.width
-        ny = (ny * world.height - (continent.yOffset or 0)) /
-                 continent.height
-    end
-
-    return nx, ny, frame.continent
+    local size = frame and computeContSize(frame.continent)
+    if not size then return nil, nil, nil end
+    return (frame.left - x) / size[1], (frame.top - y) / size[2], frame.continent
 end
 
 --=========================================================================
@@ -296,9 +275,11 @@ function C_Map.GetPlayerMapPosition(uiMapID, unit)
     local c, z, x, y = Astrolabe:GetCurrentPlayerPosition()
     if not c or not x then return nil end
     local tc, tz = resolve(uiMapID)
+    if uiMapID and not tc then return nil end
     if tc and (tc ~= c or tz ~= z) then
         local nx, ny = Astrolabe:TranslateWorldMapPosition(c, z, x, y, tc, tz)
-        if nx then x, y = nx, ny end
+        if not nx or not ny then return nil end
+        x, y = nx, ny
     end
     return _G.CreateVector2D(x, y)
 end
@@ -586,7 +567,8 @@ function C_Map.GetWorldPosFromMapPos(uiMapID, mapPos)
     local x, y = 0, 0
     if mapPos and mapPos.GetXY then x, y = mapPos:GetXY() end
     local wx, wy = Astrolabe:TranslateWorldMapPosition(c, z, x, y, c, 0)
-    return c, _G.CreateVector2D(wx or 0, wy or 0)
+    if not wx or not wy then return nil end
+    return c, _G.CreateVector2D(wx, wy)
 end
 
 -- Preserve the historical standalone facade only when Bootstrap created it.

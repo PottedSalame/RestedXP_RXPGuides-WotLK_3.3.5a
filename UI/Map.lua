@@ -1295,6 +1295,13 @@ local function SetCorpseWaypoint(wx, wy, instance, title)
     corpseWP.title = addon.locale.Get(title)
 end
 
+local function waitForPosition()
+    af.awaitingPosition = true
+    af.wrongContinent = false
+    af.element, af.distance, af.etaText = nil, nil, nil
+    af:Hide()
+end
+
 local function updateArrowData()
     local lowPrioWPs
     local loop = {}
@@ -1303,6 +1310,11 @@ local function updateArrowData()
     local HBD = LibStub("HereBeDragons-2.0")
 
     local playerInstance = select(3, HBD:GetPlayerWorldPosition())
+    if not playerInstance then
+        waitForPosition()
+        return
+    end
+    af.awaitingPosition = nil
 
     local function ProcessWaypoint(element, lowPrio, isComplete)
         if element.hidden then
@@ -1738,6 +1750,18 @@ function addon.UpdateGotoSteps()
         af:Hide()
         return
     end
+    local x, y, instance = HBD:GetPlayerWorldPosition()
+    if not (x and y and instance) then
+        if not af.awaitingPosition then waitForPosition() end
+        return
+    end
+    if af.awaitingPosition then
+        -- A hidden arrow normally resets loop waypoints. Losing a map
+        -- projection is not a loop completion or a change of continent.
+        addon.hideArrow = false
+        updateArrowData()
+        return
+    end
     if not af:IsShown() then
         for i, step in pairs(addon.RXPFrame.activeSteps) do
             if step.loop then
@@ -1759,8 +1783,6 @@ function addon.UpdateGotoSteps()
     end
 
     local minDist
-    --local zone = C_Map.GetBestMapForUnit("player")
-    local x, y, instance = HBD:GetPlayerWorldPosition()
     if af.element and af.element.instance ~= instance and instance ~= -1 then
         af.wrongContinent = true
     else
@@ -1834,7 +1856,7 @@ function addon.UpdateGotoSteps()
                             if element.persistent then
                                 element.hidden = true
                             elseif not (element.textOnly and element.hidePin and
-                                         element.wpHash ~= af.element.wpHash and not element.generated) then
+                                         element.wpHash ~= (af.element and af.element.wpHash) and not element.generated) then
                                 element.skip = true
                                 updateMap = true
                                 if not element.textOnly then
@@ -1906,7 +1928,7 @@ function addon.UpdateGotoSteps()
                 end
             end
             if currentPoint == i then element.lowPrio = true end
-        elseif element.wpHash == af.element.wpHash and radius and element.anchor.pointCount then
+        elseif af.element and element.wpHash == af.element.wpHash and radius and element.anchor.pointCount then
             local _, dist = HBD:GetWorldVector(instance, x, y, element.wx,
                                                element.wy)
             if dist and dist <= radius then
