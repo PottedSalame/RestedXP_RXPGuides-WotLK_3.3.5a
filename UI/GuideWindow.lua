@@ -1985,11 +1985,24 @@ addon.UpdateFooterStatusAnchor()
 -- Footer.cog:HookScript("OnEnter", function(self) buttonToggle = GetTime() end)
 -- Footer.cog:HookScript("OnLeave", function(self) self:Hide() end)
 
+-- A cached guide menu can outlive a chapter. Add its optional action only
+-- when the menu opens, without rebuilding the catalogue or retaining a guide.
+local function MenuWithAdvice(menu, inPlace)
+    local item = addon.currentGuide and addon.currentGuide.entryAdvice335
+    if not item or (RXPCData.currentStep or 1) > item.atStep then return menu end
+    if inPlace then
+        tinsert(menu, 1, item)
+        return menu
+    end
+    return {item, unpack(menu)}
+end
+
 function RXPFrame.DropDownMenu()
+    local menu = MenuWithAdvice(RXPFrame.menuList or {})
     if _G.EasyMenu then
-        _G.EasyMenu(RXPFrame.menuList, MenuFrame, "cursor", 0, 0, "MENU");
+        _G.EasyMenu(menu, MenuFrame, "cursor", 0, 0, "MENU");
     else
-        LibDD:EasyMenu(RXPFrame.menuList, MenuFrame, "cursor", 0, 0, "MENU");
+        LibDD:EasyMenu(menu, MenuFrame, "cursor", 0, 0, "MENU");
     end
 end
 
@@ -2450,96 +2463,8 @@ function addon:LoadGuideTable(guideGroup,guideName)
     return addon:LoadGuide(guide, nil, "manual")
 end
 
--- A later chapter often begins by turning in a quest picked up by the previous
--- chapter.  Loading it directly used to strand the player on a step that could
--- never complete.  The 3.3.5 picker uses this lightweight preflight to locate
--- that dependency and move back one chapter.  Normal #next transitions and
--- saved-character restoration deliberately bypass it.
-local function GetMissingGuideEntryQuest(guide)
-    if type(guide) ~= "table" or guide.empty then
-        return
-    end
-
-    local processed = addon.ProcessGuideTable(guide)
-    if not processed or type(processed.steps) ~= "table" then return end
-
-    local accepted = {}
-    local turnedIn = {}
-    local function IsDone(id)
-        return turnedIn[id] or addon.IsQuestTurnedIn and
-                   addon.IsQuestTurnedIn(id)
-    end
-    local function IsOnQuest(id)
-        return accepted[id] or addon.IsOnQuest and addon.IsOnQuest(id)
-    end
-    local function ProcessElement(element)
-        if type(element) ~= "table" then return end
-        local tag = element.tag
-        local ids = element.ids or
-                        (element.questId and {element.questId}) or nil
-        if type(ids) ~= "table" then return end
-
-        for _, rawId in ipairs(ids) do
-            local id = tonumber(rawId)
-            if id and id > 0 then
-                if tag == "turnin" or tag == "dailyturnin" then
-                    if not element.skipIfMissing and not IsDone(id) and
-                        not IsOnQuest(id) then
-                        return {id}
-                    end
-                    turnedIn[id] = true
-                    accepted[id] = nil
-                elseif tag == "accept" or tag == "daily" or
-                    tag == "acceptmultiple" then
-                    if addon.GetQuestPreReqState then
-                        local complete, missing = addon.GetQuestPreReqState(
-                            id, guide.group,
-                            {rewarded = turnedIn, active = accepted})
-                        if complete == false and type(missing) == "table" and
-                            #missing > 0 then return missing end
-                    end
-                    accepted[id] = true
-                end
-            end
-        end
-    end
-
-    for _, step in ipairs(processed.steps) do
-        if not step.optional then
-            for _, element in ipairs(step.elements or {}) do
-                local missing = ProcessElement(element)
-                if missing then return missing end
-            end
-        end
-    end
-end
-
-local function GuideContainsQuest(guide, questId)
-    if type(guide) ~= "table" or not tonumber(questId) then return false end
-    local fetched = addon.GetGuideQuestView and addon:GetGuideQuestView(guide) or addon:FetchGuide(guide)
-    if not fetched then return false end
-    local processed = addon.ProcessGuideTable(fetched)
-    if not processed or type(processed.steps) ~= "table" then return false end
-    questId = tonumber(questId)
-    for _, step in ipairs(processed.steps) do
-        if not step.optional then
-            for _, element in ipairs(step.elements or {}) do
-                local tag = type(element) == "table" and element.tag
-                if tag == "accept" or tag == "acceptmultiple" or
-                    tag == "daily" or tag == "complete" or tag == "turnin" or
-                    tag == "turninmultiple" or tag == "dailyturnin" then
-                    local ids = element.ids or
-                                    (element.questId and {element.questId}) or {}
-                    for _, rawId in ipairs(ids) do
-                        if tonumber(rawId) == questId then return true end
-                    end
-                end
-            end
-        end
-    end
-    return false
-end
-
+-- Only follow the authored route backwards for advice, never for loading.
+-- Match the same active branch that #next would use.
 local function ResolveGuideNext(guide)
     if type(guide) ~= "table" or type(guide.next) ~= "string" then return end
     for rawName in guide.next:gmatch("%s*([^;]+)%s*") do
@@ -2578,34 +2503,108 @@ local function ResolveGuideNext(guide)
     end
 end
 
-local function FindPreviousGuide(requestedGuide)
-    local matches = {}
-    local seen = {}
-    for _, candidate in pairs(addon.guides or {}) do
-        if type(candidate) == "table" and candidate ~= requestedGuide and
-            not seen[candidate] and addon.IsGuideActive(candidate) then
-            seen[candidate] = true
-            local nextGuide = ResolveGuideNext(candidate)
-            if nextGuide and (nextGuide == requestedGuide or
-                nextGuide.group == requestedGuide.group and
-                    nextGuide.name == requestedGuide.name) then
-                local requestedMin = tonumber((requestedGuide.name or ""):match("^(%d+)"))
-                local candidateMax = tonumber((candidate.name or ""):match("^%d+%-(%d+)"))
-                local score = candidate.subgroup == requestedGuide.subgroup and 100 or 0
-                if requestedMin and candidateMax then
-                    score = score - math.abs(requestedMin - candidateMax)
-                end
-                table.insert(matches, {guide = candidate, score = score})
+-- The catalogue already indexes pickups and rewards by quest. A mere
+-- objective or a second hand-in isn't evidence of a place to pick it up.
+local function PreviousChapter(guide, list, id)
+    local best
+    for _, entry in ipairs(list and list[id] or {}) do
+        local source, step = entry.guide, entry.step
+        if source and source.group == guide.group and source.key ~= guide.key and
+            step and not step.optional and addon.IsStepShown(step) then
+            local candidate = addon.GetGuideTable(source.group, source.name)
+            if candidate and candidate.key == source.key and
+                candidate.sourceSignature == source.sourceSignature and
+                not candidate.disabled and addon.IsGuideActive(candidate) and
+                (not candidate.hardcore or addon.settings.profile.hardcore) and
+                (not candidate.softcore or not addon.settings.profile.hardcore) then
+                local destination = ResolveGuideNext(candidate)
+                if destination and destination.key == guide.key and
+                    (not best or candidate.key < best.key) then best = candidate end
             end
         end
     end
-    table.sort(matches, function(a, b)
-        if a.score == b.score then
-            return (a.guide.name or "") < (b.guide.name or "")
+    return best
+end
+
+local function MissingQuest(id)
+    -- IsOnQuest also covers a recent acceptance before the log catches up.
+    if addon.IsQuestTurnedIn(id) or addon.IsOnQuest(id) then return false end
+    -- A collapsed or incomplete quest log doesn't prove absence.
+    return not addon.GetQuestLogPresence335 or addon.GetQuestLogPresence335(id) == false
+end
+
+local function ConditionalStep(step)
+    -- Check the entire step: .isOnQuest can follow its .turnin.
+    for _, element in ipairs(step.elements or {}) do
+        local tag = element.tag
+        if tag and (tag:match("^is") or tag == "zoneskip" or tag == "subzoneskip") then
+            return true
         end
-        return a.score > b.score
-    end)
-    return matches[1] and matches[1].guide
+    end
+end
+
+-- Inspect only the opening of the already filtered chapter. This is a hint,
+-- not a route simulation: suppress uncertain or locally supplied dependencies.
+local function EntryAdvice(guide)
+    local first = RXPCData.currentStep or 1
+    if first > 10 then return end
+    local accepted, rewarded = {}, {}
+    for index = 1, math.min(10, #guide.steps) do
+        local step = guide.steps[index]
+        local check = index >= first and not step.completed and not step.optional and
+            not step.requires and not (RXPCData.stepSkip and RXPCData.stepSkip[index]) and
+            not ConditionalStep(step)
+        for _, element in ipairs(step.elements or {}) do
+            local tag, id = element.tag, tonumber(element.questId)
+            local required = check and not element.completed and not element.manualSkip and
+                not element.skipIfMissing and not element.requiredTurnIn
+            if tag == "turnin" and id then
+                if required and not accepted[id] and not rewarded[id] then
+                    local previous = PreviousChapter(guide, addon.pickUpList, id)
+                    if previous and MissingQuest(id) then return previous, id, index end
+                end
+                rewarded[id] = true
+            elseif tag == "accept" and id then
+                if required and not (addon.skipPreReq and addon.skipPreReq[id]) and
+                    addon.GetQuestPreReqState and not accepted[id] and not rewarded[id] then
+                    local ok, missing = addon.GetQuestPreReqState(id, guide.group,
+                        {active = accepted, rewarded = rewarded})
+                    if ok == false and missing and #missing == 1 then
+                        local quest = missing[1]
+                        local previous = PreviousChapter(guide, addon.turnInList, quest)
+                        if previous and not accepted[quest] and not rewarded[quest] and
+                            MissingQuest(id) and MissingQuest(quest) then
+                            return previous, quest, index
+                        end
+                    end
+                end
+                accepted[id] = true
+            elseif tag == "acceptmultiple" or tag == "daily" then
+                for _, quest in ipairs(element.ids or {}) do accepted[quest] = true end
+            end
+        end
+    end
+end
+
+local function OfferPreviousChapter(guide)
+    local previous, quest, index = EntryAdvice(guide)
+    if not previous then return end
+    -- Keep only lightweight identities in the menu, not either parsed body.
+    local key, signature = previous.key, previous.sourceSignature
+    local name = addon.GetGuideName(previous) or previous.name
+    local item = {notCheckable = 1, atStep = index,
+        text = fmt(L("Open previous guide: %s"), name)}
+    item.func = function()
+        local current = addon.currentGuide
+        if not current or current.entryAdvice335 ~= item then return end
+        local target, id, at = EntryAdvice(current)
+        if not target or target.key ~= key or target.sourceSignature ~= signature or
+            id ~= quest or at ~= index then return end
+        addon.guideState:Load(target, false, "prerequisite")
+    end
+    guide.entryAdvice335 = item
+    addon.comms.PrettyPrint(L("Step %d may need %s (%d). For %s, Shift-right-click the guide title and choose Open previous guide."),
+        index, addon.GetQuestName(quest) or _G.QUESTS_LABEL or "Quest", quest, name)
 end
 
 -- Resolve lazy metadata before consent or destination checkpoint writes.
@@ -2630,7 +2629,7 @@ function addon:PrepareGuideLoad335(guide)
     return parsed
 end
 
-function addon:LoadGuide(guide, OnLoad, loadSource, redirectTrail, selection)
+function addon:LoadGuide(guide, OnLoad, loadSource, _, selection)
     -- Even a rejected request supersedes an older confirmation. Read-only
     -- PrepareGuideLoad335 calls intentionally do not invalidate consent.
     if addon.hardcoreGuides and addon.hardcoreGuides.CancelPendingSelection then
@@ -2655,44 +2654,15 @@ function addon:LoadGuide(guide, OnLoad, loadSource, redirectTrail, selection)
         return LoadEmptyGuide()
     end
     if addon.hardcoreGuides and not addon.hardcoreGuides:BeforeLoad(
-        guide, OnLoad, loadSource, redirectTrail) then return end
+        guide, OnLoad, loadSource) then return end
     addon.loadNextStep = false
     if addon.guideState.CancelAdvance then addon.guideState:CancelAdvance() end
     if addon.questAutomation and addon.questAutomation.ResetForGuideChange then
         addon.questAutomation:ResetForGuideChange()
     end
 
-    if loadSource == "manual" then
-        redirectTrail = redirectTrail or {}
-        local guideKey = guide.key or fmt("%s|%s", guide.group or "",
-                                          guide.name or "")
-        local missingQuests = not redirectTrail[guideKey] and
-                                  GetMissingGuideEntryQuest(guide)
-        local previousGuide = missingQuests and FindPreviousGuide(guide)
-        local missingQuest
-        if previousGuide then
-            for _, questId in ipairs(missingQuests) do
-                if GuideContainsQuest(previousGuide, questId) then
-                    missingQuest = questId
-                    break
-                end
-            end
-        end
-        if previousGuide and missingQuest then
-            redirectTrail[guideKey] = true
-            local questName = addon.GetQuestName and
-                                  addon.GetQuestName(missingQuest)
-            addon.comms.PrettyPrint(
-                "%s requires %s (%d); opening %s first.",
-                addon.GetGuideName(guide) or guide.name,
-                questName or (_G.QUESTS_LABEL or "Quest"), missingQuest,
-                addon.GetGuideName(previousGuide) or previousGuide.name)
-            return addon:LoadGuide(previousGuide, nil, "manual",
-                                   redirectTrail)
-        end
-    end
-    -- Only the successfully resolved destination may apply its checkpoint.
-    -- A prerequisite redirect above deliberately does not inherit selection.
+    -- Only this exact destination may apply a checkpoint. Advice comes
+    -- after a successful load and cannot substitute another chapter.
     if selection then OnLoad = addon.guideState:Apply(guide, selection.restart) end
     local savedStep = OnLoad and RXPCData and RXPCData.currentStep
     local savedStepId = OnLoad and RXPCData and RXPCData.currentStepId
@@ -3087,9 +3057,12 @@ function addon:LoadGuide(guide, OnLoad, loadSource, redirectTrail, selection)
     if addon.guideState and addon.guideState.RecordLoaded then
         addon.guideState:RecordLoaded(guide)
     end
+    if loadSource == "manual" and (selection or not OnLoad) and not guide.empty and
+        not (selection and selection.directed) and addon.currentGuide == guide then
+        OfferPreviousChapter(guide)
+    end
     addon:ScheduleTask(RXPFrame.GenerateMenuTable)
-    -- Internal load receipt. Redirects return their actual destination; a
-    -- matching display name alone is never proof the requested load succeeded.
+    -- A matching display name alone is never proof of a successful load.
     return addon.currentGuide
 end
 
@@ -4153,7 +4126,12 @@ function RXPFrame:GenerateMenuTable(menu)
     })
 
     -- Only update RXPFrame.menuList by default
-    if type(menu) ~= 'table' then RXPFrame.menuList = menuList end
+    if type(menu) ~= 'table' then
+        RXPFrame.menuList = menuList
+    else
+        -- The minimap supplies a caller-owned list; populate it in place.
+        MenuWithAdvice(menuList, true)
+    end
 
     return menuList
 end

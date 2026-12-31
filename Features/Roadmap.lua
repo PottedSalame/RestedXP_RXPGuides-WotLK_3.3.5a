@@ -471,12 +471,12 @@ function guideState:Load(guide, restart, source, onLoaded, canLoad)
         if not guide then return end
     end
     if addon.hardcoreGuides and not addon.hardcoreGuides:BeforeLoad(
-        guide, false, source, nil, function()
+        guide, false, source, function()
             self:Load(guide, restart, source, onLoaded, canLoad)
         end, canLoad) then return end
     self:SaveCurrent()
     local result = addon:LoadGuide(guide, nil, source or "manual", nil,
-        {restart = restart})
+        {restart = restart, directed = onLoaded ~= nil})
     local current = addon.currentGuide
     if onLoaded and result and result == current and current.group == guide.group and
         current.name == guide.name and current.key == guide.key then

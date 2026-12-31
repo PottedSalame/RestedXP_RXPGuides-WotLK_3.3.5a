@@ -205,9 +205,9 @@ local function fixture()
         self.log[self.qid] = true
         return self:element("turnin", self.qid, self.title)
     end
-    function s:loadDirectives()
+    function s:loadDirectives(mapLibrary)
         env.C_DateAndTime = {GetCurrentCalendarTime = noop}
-        env.LibStub = function() return {} end
+        env.LibStub = function() return mapLibrary or {} end
         env.GetItemCount = function() return 0 end
         env.QUEST_ITEMS_NEEDED = "%s: %d/%d"
         env.CreateVector2D = function() return {} end

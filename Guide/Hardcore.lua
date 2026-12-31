@@ -100,7 +100,7 @@ end
 
 -- Consent precedes checkpoint changes and quest-settlement cancellation.
 -- A newer selection invalidates an older prompt, even if it needs no prompt.
-function hardcore:BeforeLoad(guide, restoring, source, redirectTrail, continuation, canLoad)
+function hardcore:BeforeLoad(guide, restoring, source, continuation, canLoad)
     self:CancelPendingSelection()
     if addon.gameVersion ~= 30300 or type(guide) ~= "table" or guide.empty then return true end
     if guide.disabled or guide.internal or
@@ -136,7 +136,7 @@ function hardcore:BeforeLoad(guide, restoring, source, redirectTrail, continuati
         if continuation then continuation()
         else
             if addon.guideState then addon.guideState:SaveCurrent() end
-            addon:LoadGuide(guide, nil, source, redirectTrail)
+            addon:LoadGuide(guide, nil, source)
         end
     end, nil, guide)
     return false

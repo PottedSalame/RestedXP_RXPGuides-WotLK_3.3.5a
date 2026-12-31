@@ -13,8 +13,8 @@ return function(root, fixturesOnly)
     local factory = assert(loadfile(root .. "/tests/quest-automation-audit.lua"))
     setfenv(factory, setmetatable({arg = {root, "--fixtures"}}, {__index = _G}))
     local fixture = factory()
-    local function new()
-        local f = fixture(); f:loadDirectives()
+    local function new(player, mapLibrary)
+        local f = fixture(); f:loadDirectives(mapLibrary)
         local a, e = f.addon, f.env
         e.strlower, e.tremove, e.fmt = string.lower, table.remove, string.format
         e.coroutine = coroutine
@@ -23,7 +23,7 @@ return function(root, fixturesOnly)
             local out = {}; for k, v in pairs(value) do out[k] = type(v) == "table" and e.CopyTable(v) or v end
             return out
         end
-        a.player = {class = "WARRIOR", race = "Orc", faction = "Horde", maxlevel = 80}
+        a.player = player or {class = "WARRIOR", race = "Orc", faction = "Horde", maxlevel = 80}
         a.game, a.gameVersion, a.RXPGuides, a.guideCache, a.db = "WOTLK", 30300, {}, {}, {}
         a.settings.profile = {dungeons = {}, professions = "", phase = 6, season = 0, xprate = 1}
         a.settings.ReplaceColors = function(value) return value end
@@ -34,8 +34,8 @@ return function(root, fixturesOnly)
         a.GetGuideName = function(g) return g.name end
         a.currentGuide = nil
         a.RXPFrame.GenerateMenuTable = function() end
-        e.RXPCData.guideMetaData = {enabledDungeons = {Horde = {}}, dungeonGuides = {},
-            professionGuides = {Horde = {}}, enableGroupQuests = {}}
+        e.RXPCData.guideMetaData = {enabledDungeons = {Horde = {}, Alliance = {}}, dungeonGuides = {},
+            professionGuides = {Horde = {}, Alliance = {}}, enableGroupQuests = {}}
         e.RXPCData.guideProgress = {saved = {currentStep = 7, stepSkip = {[3] = true}}}
         f.load("DB/wotlk/dungeonData_335.lua")
         e.LibStub = function() return {DecompressDeflate = function(_, text) return text end} end
